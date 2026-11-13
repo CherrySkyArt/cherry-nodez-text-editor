@@ -13,7 +13,8 @@ import { app } from "/scripts/app.js";
 // Must match node_id in title_pubsub.py and text_editor_minimax.py.
 const PUBLISHER_TYPE = "CherryTitlePublisher";
 const SUBSCRIBER_TYPE = "CherryTitleSubscriber";
-const EDITOR_TYPE = "TextEditorMinimax";
+// Text Editor v1 and v2: same node, different frontend editor.
+const EDITOR_TYPES = new Set(["TextEditorMinimax", "TextEditorMinimaxV2"]);
 
 const NAME_WIDGET = "name"; // publisher's name
 const CHANNEL_WIDGET = "channel"; // subscriber's chosen publisher name
@@ -172,7 +173,7 @@ function findEditorTitle(output, publisherId) {
     const node = output[id];
     if (!node || visited.has(id)) break;
     visited.add(id);
-    if (node.class_type === EDITOR_TYPE) title = node._meta?.title ?? "";
+    if (EDITOR_TYPES.has(node.class_type)) title = node._meta?.title ?? "";
     link = upstreamLink(output, node);
   }
   return title;

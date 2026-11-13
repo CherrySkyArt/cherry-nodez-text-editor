@@ -49,3 +49,21 @@ class TextEditorMinimax(io.ComfyNode):
     @classmethod
     def execute(cls, text: str = "") -> io.NodeOutput:
         return io.NodeOutput(text)
+
+
+class TextEditorMinimaxV2(TextEditorMinimax):
+    """Same node as v1; only the frontend editor differs.
+
+    v2's editor types into an editable <div> instead of a <textarea>, which
+    lets "Same Line Space" indent the wrapped part of long lines while keeping
+    the caret lined up with the highlighted text (a textarea can't indent
+    wrapped rows per line). execute() is inherited unchanged.
+    """
+
+    @classmethod
+    def define_schema(cls) -> io.Schema:
+        schema = super().define_schema()
+        schema.node_id = "TextEditorMinimaxV2"
+        schema.display_name = "Text Editor v2 (Minimax) 🍒"
+        schema.search_aliases = [*schema.search_aliases, "v2", "indent"]
+        return schema

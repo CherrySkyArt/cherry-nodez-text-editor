@@ -35,6 +35,7 @@ const END_PADDING = 2;
 // be read from this node's last run.
 const TEXT_SOURCES = {
   TextEditorMinimax: "text",
+  TextEditorMinimaxV2: "text",
   CherryTitlePublisher: "text",
   PrimitiveString: "value",
   PrimitiveStringMultiline: "value",

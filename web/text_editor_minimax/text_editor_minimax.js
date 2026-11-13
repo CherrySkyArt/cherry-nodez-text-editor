@@ -2,7 +2,45 @@ import { app } from "/scripts/app.js";
 
 // Matches node_id in TextEditorMinimax.define_schema() (text_editor_minimax.py)
 const NODE_NAME = "TextEditorMinimax";
+// v2 is the same node with a different editor (see TextEditorMinimaxV2 in
+// text_editor_minimax.py): an editable <div> instead of a <textarea>, so
+// "Same Line Space" can indent wrapped rows (v2 only).
+const NODE_NAME_V2 = "TextEditorMinimaxV2";
+const EDITOR_NODE_NAMES = new Set([NODE_NAME, NODE_NAME_V2]);
 const WIDGET_NAME = "text"; // must match the INPUT_TYPES key
+
+// How far v2 indents the wrapped rows of a long line. "ch" scales with the
+// font size (1ch is about 9px at the default 15px).
+const WRAP_INDENT = "1ch";
+
+// User-level defaults shown in ComfyUI's Settings dialog under
+// "Cherry Text Editor". They only seed brand-new nodes; existing nodes keep
+// whatever font size / line height is saved in their node.properties.
+const SETTING_FONT_SIZE = "CherryTextEditor.DefaultFontSize";
+const SETTING_LINE_HEIGHT = "CherryTextEditor.DefaultLineHeight";
+const SETTING_SAME_LINE_SPACE = "CherryTextEditor.DefaultSameLineSpace";
+const SETTINGS_CATEGORY = "Cherry Text Editor";
+const FALLBACK_FONT_SIZE = 15;
+const FALLBACK_LINE_HEIGHT = 1.2;
+const FALLBACK_SAME_LINE_SPACE = true;
+
+function readSetting(id) {
+  try {
+    return app.extensionManager?.setting?.get?.(id) ?? app.ui?.settings?.getSettingValue?.(id);
+  } catch {
+    return undefined;
+  }
+}
+
+function getBooleanSetting(id, fallback) {
+  const value = readSetting(id);
+  return typeof value === "boolean" ? value : fallback;
+}
+
+function getSetting(id, fallback) {
+  const num = Number(readSetting(id));
+  return Number.isFinite(num) && num > 0 ? num : fallback;
+}
 
 function escapeHtml(str) {
   return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -384,6 +422,20 @@ function injectStyles() {
     }
     .tem-highlight { color: #d4d4d4; pointer-events: none; }
     .tem-highlight > div { white-space: inherit; }
+    /* v2 "Same Line Space": indents every row of a line except its first.
+       "each-line" restarts that at every real newline, and the same rule is
+       applied to both layers, so the editable div (one block with "\\n"s)
+       and the highlight layer (one <div> per line) wrap identically and the
+       caret stays on the text. A textarea ignores "each-line", which is why
+       v1 can't do this. */
+    .tem-wrap.tem-v2.tem-same-line-space .tem-body.wrap .tem-highlight,
+    .tem-wrap.tem-v2.tem-same-line-space .tem-body.wrap .tem-input {
+      text-indent: var(--tem-wrap-indent, ${WRAP_INDENT}) each-line hanging;
+    }
+    .tem-wrap.tem-v2 .tem-input {
+      user-select: text;
+      -webkit-user-select: text;
+    }
     .tem-input {
       position: absolute;
       top: 0; left: 0;
@@ -446,12 +498,31 @@ function buildEditorElement(
   onFontFamilyChange,
   onGoogleFontsChange,
   initialAutoIncrementShots,
-  onAutoIncrementShotsChange
+  onAutoIncrementShotsChange,
+  initialSameLineSpace,
+  onSameLineSpaceChange,
+  variant = "v1"
 ) {
   injectStyles();
 
+  const isV2 = variant === "v2";
+  // "Same Line Space" (indenting wrapped rows) is v2 only: v1's textarea
+  // can't indent them without the caret drifting off the text.
+  const sameLineSpaceMarkup = isV2
+    ? `<label class="tem-settings-check" title="Indents the wrapped part of long lines (word wrap only), so it's easy to see where a line carries on">
+              <input class="tem-samelinespace-toggle" type="checkbox" />
+              Same Line Space
+            </label>`
+    : "";
+  // v1 types into a textarea; v2 into a plain-text editable div, which
+  // (unlike a textarea) can indent wrapped rows per line. Both sit invisibly
+  // over the highlight layer and are only there for the caret/selection.
+  const inputMarkup = isV2
+    ? `<div class="tem-input" contenteditable="plaintext-only" spellcheck="true" role="textbox" aria-multiline="true"></div>`
+    : `<textarea class="tem-input" spellcheck="true"></textarea>`;
+
   const root = document.createElement("div");
-  root.className = "tem-wrap";
+  root.className = isV2 ? "tem-wrap tem-v2" : "tem-wrap";
   root.innerHTML = `
     <div class="tem-toolbar">
       <div class="tem-font-group">
@@ -470,6 +541,7 @@ function buildEditorElement(
               <input class="tem-autoshots-toggle" type="checkbox" />
               Auto increment shots
             </label>
+            ${sameLineSpaceMarkup}
           </div>
           <hr class="tem-settings-divider" />
           <div class="tem-settings-row">
@@ -498,7 +570,7 @@ function buildEditorElement(
         <div class="tem-gutter"></div>
         <div class="tem-text">
           <div class="tem-highlight"></div>
-          <textarea class="tem-input" spellcheck="true"></textarea>
+          ${inputMarkup}
         </div>
       </div>
     </div>
@@ -522,8 +594,10 @@ function buildEditorElement(
   const googleFontsList = root.querySelector(".tem-google-fonts-list");
   const googleFontAddBtn = root.querySelector(".tem-google-font-add");
   const autoShotsToggle = root.querySelector(".tem-autoshots-toggle");
+  const sameLineSpaceToggle = root.querySelector(".tem-samelinespace-toggle"); // v2 only
 
   let wrapEnabled = true;
+  let sameLineSpace = !!initialSameLineSpace;
   // On unless explicitly turned off, so nodes saved before this setting
   // existed get it too.
   let autoIncrementShots = initialAutoIncrementShots !== false;
@@ -546,7 +620,37 @@ function buildEditorElement(
   // kept alongside the url so re-injecting the <link> on reload never needs
   // to re-parse it.
   let googleFonts = Array.isArray(initialGoogleFonts) ? initialGoogleFonts.slice() : [];
-  input.value = initialValue || "";
+
+  // Text accessors, so nothing else needs to know which input v1/v2 uses.
+  //
+  // v2's editable div: Chrome stores newlines as "\n" text and sometimes
+  // <br>, and whenever the text ends in a newline it adds one extra trailing
+  // "\n" or <br> as a placeholder, so the empty last line has somewhere to
+  // put the caret. So reading drops exactly one trailing newline, and
+  // writing adds the placeholder back when the text ends with "\n".
+  function readDivText() {
+    let text = "";
+    for (const node of input.childNodes) {
+      if (node.nodeType === Node.TEXT_NODE) text += node.data;
+      else if (node.nodeName === "BR") text += "\n";
+      else text += node.textContent; // not expected in plaintext-only, but don't lose text
+    }
+    return text.endsWith("\n") ? text.slice(0, -1) : text;
+  }
+  function writeDivText(text) {
+    input.textContent = text.endsWith("\n") ? `${text}\n` : text;
+  }
+  const getText = isV2 ? readDivText : () => input.value;
+  const setText = isV2 ? writeDivText : (text) => (input.value = text);
+
+  if (isV2 && input.contentEditable !== "plaintext-only") {
+    // Very old browsers ignore "plaintext-only"; fall back to a rich-text
+    // editable div. Paste is forced to plain text below either way.
+    console.warn("[text_editor_minimax] contenteditable=plaintext-only unsupported; v2 editor using contenteditable=true");
+    input.contentEditable = "true";
+  }
+
+  setText(initialValue || "");
 
   for (const group of BUILTIN_FONT_GROUPS) {
     const optgroup = document.createElement("optgroup");
@@ -596,7 +700,7 @@ function buildEditorElement(
   // line's actual rendered height (after real word-wrapping) can be measured
   // from the DOM, instead of estimating wrapped-row counts from char widths.
   function renderHighlight() {
-    const lines = input.value.split("\n");
+    const lines = getText().split("\n");
     highlight.innerHTML = lines
       .map((line) => `<div>${highlightLine(line) || "&nbsp;"}</div>`)
       .join("");
@@ -604,13 +708,15 @@ function buildEditorElement(
 
   function updateGutter() {
     const lineEls = highlight.children;
-    const singleLineHeight = lineEls[0]?.getBoundingClientRect().height || 0;
+    // One visual row's height, from the CSS values rather than measuring line
+    // 1 (which is wrong whenever line 1 itself wraps). offsetHeight is in
+    // layout px, unaffected by the canvas zoom transform, so it matches.
+    const singleLineHeight = fontSize * lineHeightMultiplier;
     const rows = [];
     for (let i = 0; i < lineEls.length; i++) {
       rows.push(String(i + 1));
       if (wrapEnabled && singleLineHeight > 0) {
-        const lineHeight = lineEls[i].getBoundingClientRect().height;
-        const visualRows = Math.max(1, Math.round(lineHeight / singleLineHeight));
+        const visualRows = Math.max(1, Math.round(lineEls[i].offsetHeight / singleLineHeight));
         for (let r = 1; r < visualRows; r++) rows.push("");
       }
     }
@@ -629,7 +735,7 @@ function buildEditorElement(
     renderHighlight();
     syncInputHeight();
     updateGutter();
-    onChange?.(input.value);
+    onChange?.(getText());
   }
 
   function applyFontSize() {
@@ -665,6 +771,13 @@ function buildEditorElement(
   function applyAutoIncrementShots() {
     autoShotsToggle.checked = autoIncrementShots;
     onAutoIncrementShotsChange?.(autoIncrementShots);
+  }
+
+  function applySameLineSpace() {
+    if (!isV2) return;
+    sameLineSpaceToggle.checked = sameLineSpace;
+    root.classList.toggle("tem-same-line-space", sameLineSpace);
+    onSameLineSpaceChange?.(sameLineSpace);
   }
 
   function persistGoogleFonts() {
@@ -788,6 +901,80 @@ function buildEditorElement(
   }
 
   input.addEventListener("input", update);
+
+  if (isV2) {
+    // ComfyUI only treats <textarea>/<input> (and contentEditable === "true")
+    // as text fields. "plaintext-only" isn't recognized, so without these, its
+    // shortcuts would run while typing here: Delete would delete the node,
+    // Ctrl+V would paste copied nodes into the graph, Ctrl+A select all nodes.
+    // ComfyUI's handlers listen on window/document, so stopping propagation
+    // here keeps them out — but only for keys a text field owns, so
+    // shortcuts like Ctrl+Enter (queue) still work, the same as in v1.
+    const TEXT_CTRL_KEYS = new Set([
+      "a", "c", "v", "x", "z", "y",
+      "backspace", "delete", "home", "end",
+      "arrowleft", "arrowright", "arrowup", "arrowdown",
+    ]);
+    input.addEventListener("keydown", (e) => {
+      const ctrl = e.ctrlKey || e.metaKey;
+      if ((!ctrl && !e.altKey) || (ctrl && !e.altKey && TEXT_CTRL_KEYS.has(e.key.toLowerCase()))) {
+        e.stopPropagation();
+      }
+    });
+
+    // Raw text offset of a DOM position inside the div, counting <br> as "\n"
+    // like readDivText() does.
+    function textOffset(container, offset) {
+      const range = document.createRange();
+      range.setStart(input, 0);
+      range.setEnd(container, offset);
+      let length = 0;
+      const walk = (node) => {
+        if (node.nodeType === Node.TEXT_NODE) length += node.data.length;
+        else if (node.nodeName === "BR") length += 1;
+        else node.childNodes.forEach(walk);
+      };
+      range.cloneContents().childNodes.forEach(walk);
+      return length;
+    }
+
+    // Selected text from our own model rather than the browser's, which
+    // would also put HTML (with the invisible text color) on the clipboard
+    // and could include the trailing newline placeholder.
+    function selectedText() {
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0) return "";
+      const range = sel.getRangeAt(0);
+      if (!input.contains(range.startContainer) && range.startContainer !== input) return "";
+      const text = getText();
+      const start = Math.min(text.length, textOffset(range.startContainer, range.startOffset));
+      const end = Math.min(text.length, textOffset(range.endContainer, range.endOffset));
+      return text.slice(start, end);
+    }
+
+    function onCopyOrCut(e) {
+      e.stopPropagation();
+      const text = selectedText();
+      if (!text || !e.clipboardData) return; // nothing selected: let the browser do its default
+      e.preventDefault();
+      e.clipboardData.setData("text/plain", text);
+      // execCommand keeps the deletion in the native undo history.
+      if (e.type === "cut") document.execCommand("delete");
+    }
+    input.addEventListener("copy", onCopyOrCut);
+    input.addEventListener("cut", onCopyOrCut);
+
+    input.addEventListener("paste", (e) => {
+      e.stopPropagation();
+      // plaintext-only already pastes plain text natively; only the
+      // rich-text fallback needs forcing.
+      if (input.contentEditable === "true") {
+        e.preventDefault();
+        document.execCommand("insertText", false, e.clipboardData?.getData("text/plain") ?? "");
+      }
+    });
+  }
+
   // Stop ComfyUI's canvas from also handling drag/zoom while typing/scrolling.
   // Middle-click (button 1) is left alone so canvas panning still works over the textarea.
   // MIDDLE: 
@@ -831,6 +1018,11 @@ function buildEditorElement(
     applyAutoIncrementShots();
   });
 
+  sameLineSpaceToggle?.addEventListener("change", () => {
+    sameLineSpace = sameLineSpaceToggle.checked;
+    applySameLineSpace();
+  });
+
   googleFontAddBtn.addEventListener("click", addGoogleFontRow);
 
   wrapBtn.addEventListener("click", () => {
@@ -844,11 +1036,23 @@ function buildEditorElement(
 
   copyBtn.addEventListener("click", async () => {
     try {
-      await navigator.clipboard.writeText(input.value);
+      await navigator.clipboard.writeText(getText());
     } catch {
-      input.select();
-      document.execCommand("copy");
-      input.setSelectionRange(0, 0);
+      if (isV2) {
+        // Select the whole div; the copy handler above then supplies the
+        // plain text.
+        const sel = window.getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(input);
+        sel.removeAllRanges();
+        sel.addRange(range);
+        document.execCommand("copy");
+        sel.removeAllRanges();
+      } else {
+        input.select();
+        document.execCommand("copy");
+        input.setSelectionRange(0, 0);
+      }
     }
     copyBtn.textContent = "✅";
     copyBtn.classList.add("active");
@@ -895,13 +1099,14 @@ function buildEditorElement(
   applyLineHeight();
   applyFontFamily();
   applyAutoIncrementShots();
+  applySameLineSpace();
   update();
 
   return {
     root,
-    getValue: () => input.value,
+    getValue: getText,
     setValue: (v) => {
-      input.value = v ?? "";
+      setText(v ?? "");
       update();
     },
     // Detaches everything registered outside `root` (document listeners,
@@ -918,8 +1123,37 @@ console.log("[text_editor_minimax] extension script loaded"); // confirms the JS
 
 app.registerExtension({
   name: "minimax.TextEditorMinimax",
+  settings: [
+    {
+      id: SETTING_FONT_SIZE,
+      category: [SETTINGS_CATEGORY, "Defaults", "Font size"],
+      name: "Default font size (px) for new Text Editor nodes",
+      tooltip: "Existing nodes keep their own font size.",
+      type: "number",
+      defaultValue: FALLBACK_FONT_SIZE,
+      attrs: { min: 4, max: 500, step: 1 },
+    },
+    {
+      id: SETTING_LINE_HEIGHT,
+      category: [SETTINGS_CATEGORY, "Defaults", "Line height"],
+      name: "Default line height for new Text Editor nodes",
+      tooltip: "Multiplier of the font size (1.0 - 3.0). Existing nodes keep their own line height.",
+      type: "number",
+      defaultValue: FALLBACK_LINE_HEIGHT,
+      attrs: { min: 1, max: 3, step: 0.1 },
+    },
+    {
+      id: SETTING_SAME_LINE_SPACE,
+      category: [SETTINGS_CATEGORY, "Defaults", "Same Line Space"],
+      name: "Same Line Space: indent the wrapped part of long lines in new Text Editor v2 nodes",
+      tooltip: "Can also be toggled per node in its ⚙️ Advanced Settings. Existing nodes keep their own choice.",
+      type: "boolean",
+      defaultValue: FALLBACK_SAME_LINE_SPACE,
+    },
+  ],
   async beforeRegisterNodeDef(nodeType, nodeData) {
-    if (nodeData.name !== NODE_NAME) return;
+    if (!EDITOR_NODE_NAMES.has(nodeData.name)) return;
+    const variant = nodeData.name === NODE_NAME_V2 ? "v2" : "v1";
     console.log("[text_editor_minimax] starting........ 0 ");
 
     // Workflow restore calls node.configure(data) with the saved size/
@@ -979,11 +1213,13 @@ app.registerExtension({
             () => {
               node.setDirtyCanvas(true, false);
             },
-            node.properties.fontSize,
+            // New nodes have no saved value yet, so fall back to the
+            // user's defaults from Settings > Cherry Text Editor.
+            node.properties.fontSize ?? getSetting(SETTING_FONT_SIZE, FALLBACK_FONT_SIZE),
             (fontSize) => {
               node.properties.fontSize = fontSize;
             },
-            node.properties.lineHeight,
+            node.properties.lineHeight ?? getSetting(SETTING_LINE_HEIGHT, FALLBACK_LINE_HEIGHT),
             (lineHeight) => {
               node.properties.lineHeight = lineHeight;
             },
@@ -998,7 +1234,13 @@ app.registerExtension({
             node.properties.autoIncrementShots,
             (enabled) => {
               node.properties.autoIncrementShots = enabled;
-            }
+            },
+            node.properties.sameLineSpace ??
+              getBooleanSetting(SETTING_SAME_LINE_SPACE, FALLBACK_SAME_LINE_SPACE),
+            (enabled) => {
+              node.properties.sameLineSpace = enabled;
+            },
+            variant
           );
           editor.root.style.minHeight = "220px";
           editor.root.style.minWidth = "340px";

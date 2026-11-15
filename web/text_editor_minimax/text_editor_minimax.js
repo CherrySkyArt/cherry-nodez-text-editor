@@ -24,6 +24,34 @@ const FALLBACK_FONT_SIZE = 15;
 const FALLBACK_LINE_HEIGHT = 1.2;
 const FALLBACK_SAME_LINE_SPACE = true;
 
+// Keys a text field owns. ComfyUI treats <textarea>, <input>, and
+// contentEditable === "true" as text fields, but not "plaintext-only"
+// (v2's editor), so these have to be claimed here.
+const TEXT_FIELD_KEYS = new Set([
+  "a", "c", "v", "x", "z", "y",
+  "backspace", "delete", "home", "end",
+  "arrowleft", "arrowright", "arrowup", "arrowdown",
+]);
+
+function isTextFieldKey(e) {
+  const ctrl = e.ctrlKey || e.metaKey;
+  return (!ctrl && !e.altKey) || (ctrl && !e.altKey && TEXT_FIELD_KEYS.has(e.key.toLowerCase()));
+}
+
+// Registered at import, before other extensions attach their setup()
+// listeners. Canvas arrow-key panning listens on window during capture,
+// ignores <textarea>/<input> only, and preventDefault()s arrow keys.
+// That runs before a listener on the div can stopPropagation, so the
+// caret never moves. Stopping here — without preventDefault — leaves the
+// browser's own caret/selection movement and keeps the pan off the editor.
+// Alt combinations are left alone so canvas shortcuts still work.
+window.addEventListener("keydown", (e) => {
+  const target = e.target;
+  if (!(target instanceof Element) || !target.closest(".tem-v2 .tem-input")) return;
+  if (!isTextFieldKey(e)) return;
+  e.stopImmediatePropagation();
+}, true);
+
 function readSetting(id) {
   try {
     return app.extensionManager?.setting?.get?.(id) ?? app.ui?.settings?.getSettingValue?.(id);
@@ -435,6 +463,21 @@ function injectStyles() {
     .tem-wrap.tem-v2 .tem-input {
       user-select: text;
       -webkit-user-select: text;
+      /* Glyphs stay invisible so the highlight underneath shows through.
+         -webkit-text-fill-color is what Chrome actually paints; spellcheck
+         otherwise draws the editing layer in the default text color on undo. */
+      -webkit-text-fill-color: transparent;
+    }
+    .tem-wrap.tem-v2 .tem-input::spelling-error,
+    .tem-wrap.tem-v2 .tem-input::grammar-error {
+      color: transparent;
+      -webkit-text-fill-color: transparent;
+    }
+    .tem-wrap.tem-v2 .tem-input::spelling-error {
+      text-decoration-color: #fc6a6a;
+    }
+    .tem-wrap.tem-v2 .tem-input::grammar-error {
+      text-decoration-color: #6adb6a;
     }
     .tem-input {
       position: absolute;
@@ -442,7 +485,7 @@ function injectStyles() {
       min-height: 100%;
       background: transparent;
       color: transparent;
-      caret-color: #fff;
+      caret-color: #eb00ff;
       border: none;
       outline: none;
       resize: none;
@@ -628,17 +671,121 @@ function buildEditorElement(
   // "\n" or <br> as a placeholder, so the empty last line has somewhere to
   // put the caret. So reading drops exactly one trailing newline, and
   // writing adds the placeholder back when the text ends with "\n".
-  function readDivText() {
+  // Undo may also restore one <div> per line; those count as line breaks.
+  // Inline nodes (spellcheck wrappers) do not.
+  const BLOCK_TAGS = new Set(["DIV", "P", "LI", "BLOCKQUOTE", "H1", "H2", "H3", "H4", "H5", "H6"]);
+
+  function collectEditableText(root, stop) {
     let text = "";
-    for (const node of input.childNodes) {
-      if (node.nodeType === Node.TEXT_NODE) text += node.data;
-      else if (node.nodeName === "BR") text += "\n";
-      else text += node.textContent; // not expected in plaintext-only, but don't lose text
+    let hit = false;
+    const visit = (node) => {
+      if (hit) return;
+      if (node.nodeType === Node.TEXT_NODE) {
+        if (stop && node === stop.container) {
+          text += node.data.slice(0, stop.offset);
+          hit = true;
+          return;
+        }
+        text += node.data;
+        return;
+      }
+      if (node.nodeName === "BR") {
+        text += "\n";
+        if (stop && node === stop.container) hit = true;
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const block = BLOCK_TAGS.has(node.nodeName);
+      if (stop && node === stop.container) {
+        const kids = node.childNodes;
+        for (let i = 0; i < stop.offset && i < kids.length; i++) visit(kids[i]);
+        hit = true;
+        return;
+      }
+      if (!block) {
+        node.childNodes.forEach(visit);
+        return;
+      }
+      if (stop && node.contains(stop.container)) {
+        node.childNodes.forEach(visit);
+        return;
+      }
+      const before = text.length;
+      node.childNodes.forEach(visit);
+      if (hit) return;
+      const inner = text.slice(before);
+      const placeholderBr = inner === "\n" && node.childNodes.length === 1 && node.firstChild?.nodeName === "BR";
+      if (!placeholderBr && !text.endsWith("\n")) text += "\n";
+    };
+    if (stop && root === stop.container) {
+      const kids = root.childNodes;
+      for (let i = 0; i < stop.offset && i < kids.length; i++) visit(kids[i]);
+    } else {
+      root.childNodes.forEach(visit);
     }
+    return text;
+  }
+
+  function readDivText() {
+    const text = collectEditableText(input, null);
     return text.endsWith("\n") ? text.slice(0, -1) : text;
   }
   function writeDivText(text) {
     input.textContent = text.endsWith("\n") ? `${text}\n` : text;
+  }
+
+  function editableDomHasBlocks() {
+    const stack = [...input.childNodes];
+    while (stack.length) {
+      const node = stack.pop();
+      if (node.nodeType !== Node.ELEMENT_NODE) continue;
+      if (BLOCK_TAGS.has(node.nodeName)) return true;
+      stack.push(...node.childNodes);
+    }
+    return false;
+  }
+
+  // Undo can leave one block per line. That wraps differently from the
+  // highlight (one text node, "\\n"s), so the lines jump. Flatten before
+  // painting. contentEditable is off during the write so this is not a new
+  // undo step. Inline spellcheck markup is left alone.
+  function flattenEditableDom() {
+    if (!isV2 || !editableDomHasBlocks()) return;
+    const sel = window.getSelection();
+    let caret = null;
+    if (sel && sel.rangeCount > 0) {
+      const range = sel.getRangeAt(0);
+      if (input.contains(range.startContainer) || range.startContainer === input) {
+        const logicalLength = readDivText().length;
+        const clamp = (container, offset) =>
+          Math.max(0, Math.min(logicalLength, collectEditableText(input, { container, offset }).length));
+        caret = {
+          start: clamp(range.startContainer, range.startOffset),
+          end: clamp(range.endContainer, range.endOffset),
+        };
+      }
+    }
+    const text = readDivText();
+    const mode = input.getAttribute("contenteditable") || "plaintext-only";
+    const wasFocused = document.activeElement === input;
+    input.contentEditable = "false";
+    writeDivText(text);
+    input.setAttribute("contenteditable", mode);
+    if (wasFocused) input.focus({ preventScroll: true });
+    if (!caret) return;
+    const node = input.firstChild;
+    const range = document.createRange();
+    if (!node || node.nodeType !== Node.TEXT_NODE) {
+      range.setStart(input, 0);
+      range.collapse(true);
+    } else {
+      const max = node.data.length;
+      range.setStart(node, Math.min(Math.min(caret.start, caret.end), max));
+      range.setEnd(node, Math.min(Math.max(caret.start, caret.end), max));
+    }
+    const next = window.getSelection();
+    next.removeAllRanges();
+    next.addRange(range);
   }
   const getText = isV2 ? readDivText : () => input.value;
   const setText = isV2 ? writeDivText : (text) => (input.value = text);
@@ -731,11 +878,20 @@ function buildEditorElement(
     input.style.height = `${Math.max(input.scrollHeight, highlight.offsetHeight)}px`;
   }
 
+  // Flattening writes the div, which can fire "input" and re-enter update.
+  let updating = false;
   function update() {
-    renderHighlight();
-    syncInputHeight();
-    updateGutter();
-    onChange?.(getText());
+    if (updating) return;
+    updating = true;
+    try {
+      flattenEditableDom();
+      renderHighlight();
+      syncInputHeight();
+      updateGutter();
+      onChange?.(getText());
+    } finally {
+      updating = false;
+    }
   }
 
   function applyFontSize() {
@@ -903,23 +1059,13 @@ function buildEditorElement(
   input.addEventListener("input", update);
 
   if (isV2) {
-    // ComfyUI only treats <textarea>/<input> (and contentEditable === "true")
-    // as text fields. "plaintext-only" isn't recognized, so without these, its
-    // shortcuts would run while typing here: Delete would delete the node,
-    // Ctrl+V would paste copied nodes into the graph, Ctrl+A select all nodes.
-    // ComfyUI's handlers listen on window/document, so stopping propagation
-    // here keeps them out — but only for keys a text field owns, so
-    // shortcuts like Ctrl+Enter (queue) still work, the same as in v1.
-    const TEXT_CTRL_KEYS = new Set([
-      "a", "c", "v", "x", "z", "y",
-      "backspace", "delete", "home", "end",
-      "arrowleft", "arrowright", "arrowup", "arrowdown",
-    ]);
+    // Bubble-phase backup for the window capture listener above. ComfyUI's
+    // handlers listen on window/document, so stopping propagation here keeps
+    // them out of keys a text field owns: Delete would delete the node,
+    // Ctrl+V would paste copied nodes, Ctrl+A would select all nodes.
+    // Shortcuts like Ctrl+Enter (queue) still propagate, the same as in v1.
     input.addEventListener("keydown", (e) => {
-      const ctrl = e.ctrlKey || e.metaKey;
-      if ((!ctrl && !e.altKey) || (ctrl && !e.altKey && TEXT_CTRL_KEYS.has(e.key.toLowerCase()))) {
-        e.stopPropagation();
-      }
+      if (isTextFieldKey(e)) e.stopPropagation();
     });
 
     // Raw text offset of a DOM position inside the div, counting <br> as "\n"

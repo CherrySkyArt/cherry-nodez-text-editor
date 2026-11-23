@@ -210,6 +210,8 @@ function injectStyles() {
       display: flex;
       flex-direction: column;
       width: 100%;
+      max-width: 100%;
+      min-width: 0;
       height: 100%;
       background: #1e1e1e;
       border: 1px solid #333;
@@ -404,6 +406,7 @@ function injectStyles() {
       position: relative;
       display: flex;
       flex: 1 1 auto;
+      min-width: 0;
       min-height: 0;
     }
     .tem-wrap {
@@ -415,6 +418,7 @@ function injectStyles() {
       flex: 1 1 auto;
       display: flex;
       align-items: stretch;
+      min-width: 0;
       overflow: auto;
     }
     .tem-gutter {
@@ -1255,6 +1259,15 @@ function buildEditorElement(
       setText(v ?? "");
       update();
     },
+
+    // HERE ! ! ! !
+    // maybe this fixes the bug???
+    // Re-measures the editor (highlight height, textarea height, gutter rows).
+    refresh: () => {
+      syncInputHeight();
+      updateGutter();
+    },
+
     // Detaches everything registered outside `root` (document listeners,
     // ResizeObserver) so a deleted node can be garbage-collected.
     destroy: () => {
@@ -1389,7 +1402,10 @@ app.registerExtension({
             variant
           );
           editor.root.style.minHeight = "220px";
-          editor.root.style.minWidth = "340px";
+          // No minWidth here. Nodes 2.0 puts this element in a grid column
+          // whose max is min-content, so a 340px floor becomes the width the
+          // column locks to (the random ~300px). The node min_size below
+          // still stops the node itself from going under 340.
 
           if (typeof node.addDOMWidget !== "function") {
             console.error(
@@ -1404,6 +1420,16 @@ app.registerExtension({
             getMinHeight: () => 220,
             getMinWidth: () => 340,
           });
+          // The canvas overlay sizes the DOM box as `widget.width ?? node.width`.
+          // A numeric widget.width (the side panel stamps one) freezes that box
+          // while the node keeps resizing. Always report the live node width.
+          Object.defineProperty(widget, "width", {
+            configurable: true,
+            get() {
+              return node.size?.[0];
+            },
+            set() {},
+          });
           // Like comment stripping, shot renumbering only applies to the text
           // sent downstream; the editor keeps whatever the user typed.
           widget.serializeValue = () => {
@@ -1411,24 +1437,46 @@ app.registerExtension({
             return node.properties.autoIncrementShots !== false ? renumberShots(text) : text;
           };
 
+          // Nodes 2.0 lays widgets out in
+          //   min-content | minmax(80px, min-content) | minmax(125px, 1fr)
+          // The editor's grid item often lands in the middle column only.
+          // That column cannot grow past the editor's own min-content, which
+          // is the toolbar (a few hundred pixels, and it changes with font
+          // size and zoom). The node grows; the editor stays put. Span every
+          // column after the socket so the 1fr track is included.
+          function stretchEditor() {
+            const root = editor.root;
+            root.style.width = "100%";
+            root.style.maxWidth = "100%";
+            root.style.minWidth = "0";
+            const row = root.closest(".lg-node-widget");
+            if (!row) return;
+            let item = root;
+            while (item.parentElement && item.parentElement !== row) item = item.parentElement;
+            item.style.gridColumn = "2 / -1";
+            item.style.width = "100%";
+            item.style.minWidth = "0";
+            item.style.maxWidth = "100%";
+            item.style.justifySelf = "stretch";
+          }
+          editor.root.addEventListener("pointerdown", stretchEditor, true);
+          const stretchObserver = new ResizeObserver(stretchEditor);
+          stretchObserver.observe(editor.root);
+          stretchEditor();
+
           // ComfyUI calls widget.onRemove when the node is deleted (it's
           // also what removes the DOM element), so chain our cleanup onto it.
           const onWidgetRemove = widget.onRemove;
           widget.onRemove = function () {
+            stretchObserver.disconnect();
+            editor.root.removeEventListener("pointerdown", stretchEditor, true);
             editor.destroy();
             return onWidgetRemove?.apply(this, arguments);
           };
 
-          // getMinWidth/getMinHeight above only influence computeSize() (used
-          // for the initial auto-size below). LiteGraph does not otherwise
-          // stop the node itself from being resized (or laid out, e.g. right
-          // after selecting it) below that size — and once the node's actual
-          // graph-space width drops under 340, the DOM widget's rendered box
-          // shrinks with it. The inner CSS min-width/min-height on
-          // editor.root can't fix that from the inside: it just overflows
-          // its now-too-small container, which looks like the editor being
-          // "locked" at 340 (or snapping smaller still) instead of actually
-          // resizing. So clamp the node's own size directly on every resize.
+          // getMinWidth is ignored by this frontend. min_size is what stops a
+          // drag below the editor, and onResize covers the other layout paths
+          // that ignore min_size.
           const MIN_NODE_WIDTH = 340;
           const MIN_NODE_HEIGHT = 220;
           // LiteGraph's own drag-resize handler clamps against node.min_size
@@ -1442,6 +1490,7 @@ app.registerExtension({
               size[0] = Math.max(size[0], MIN_NODE_WIDTH);
               size[1] = Math.max(size[1], MIN_NODE_HEIGHT);
             }
+            stretchEditor();
             return result;
           };
 

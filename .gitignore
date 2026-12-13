@@ -9,6 +9,8 @@ __pycache__/*
 dist/
 build/
 *.egg
+test123.txt
+
 
 # Virtual environments
 .venv/

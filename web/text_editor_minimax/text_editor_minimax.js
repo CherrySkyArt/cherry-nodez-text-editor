@@ -24,6 +24,60 @@ const FALLBACK_FONT_SIZE = 15;
 const FALLBACK_LINE_HEIGHT = 1.2;
 const FALLBACK_SAME_LINE_SPACE = true;
 
+function hslToHex(hue, sat, light) {
+  const s = sat / 100;
+  const l = light / 100;
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const hp = (((hue % 360) + 360) % 360) / 60;
+  const x = c * (1 - Math.abs((hp % 2) - 1));
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  if (hp < 1) {
+    r = c;
+    g = x;
+  } else if (hp < 2) {
+    r = x;
+    g = c;
+  } else if (hp < 3) {
+    g = c;
+    b = x;
+  } else if (hp < 4) {
+    g = x;
+    b = c;
+  } else if (hp < 5) {
+    r = x;
+    b = c;
+  } else {
+    r = c;
+    b = x;
+  }
+  const m = l - c / 2;
+  const hex = (channel) => Math.round((channel + m) * 255).toString(16).padStart(2, "0");
+  return `#${hex(r)}${hex(g)}${hex(b)}`;
+}
+
+// One dark color. Saturation runs from muted up to fully saturated, so two
+// clicks of the same hue can look quite different. Lightness can go darker
+// than before, and the bright end is unchanged. Yellow turns olive first as
+// it gets darker, so that hue stays a little higher and a little stronger.
+function randomSemiDarkHex() {
+  const hue = Math.random() * 360;
+  const yellow = Math.exp(-((hue - 55) ** 2) / (2 * 18 ** 2));
+  const sat = Math.min(100, 38 + yellow * 14 + Math.random() * 62);
+  const light = (16 + yellow * 8 + Math.random() * 25) * 0.9;
+  return hslToHex(hue, sat, light);
+}
+
+// Header (`color`) and body (`bgcolor`) are separate rolls, so they can be
+// different hues.
+function randomSemiDarkNodeColors() {
+  return {
+    color: randomSemiDarkHex(),
+    bgcolor: randomSemiDarkHex(),
+  };
+}
+
 // Keys a text field owns. ComfyUI treats <textarea>, <input>, and
 // contentEditable === "true" as text fields, but not "plaintext-only"
 // (v2's editor), so these have to be claimed here.
@@ -250,6 +304,22 @@ function injectStyles() {
     }
     .tem-copy-btn svg {
       display: block;
+    }
+    .tem-color-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      padding: 2px 6px;
+    }
+    .tem-color-swatch {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      background: conic-gradient(#a33b2b, #a37b14, #2f7a45, #2a6499, #6d3a8c, #a33b2b);
+      box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.28);
+    }
+    .tem-color-swatch.picked {
+      background: var(--tem-swatch, #3a3a3a);
     }
     .tem-settings-wrap {
       position: relative;
@@ -548,6 +618,8 @@ function buildEditorElement(
   onAutoIncrementShotsChange,
   initialSameLineSpace,
   onSameLineSpaceChange,
+  initialNodeBg,
+  onNodeColor,
   variant = "v1"
 ) {
   injectStyles();
@@ -579,6 +651,7 @@ function buildEditorElement(
       </div>
       <button class="tem-wrap-btn active" type="button">Wrap: On</button>
       <button class="tem-copy-btn" type="button" title="Copy text">${COPY_ICON_SVG}</button>
+      <button class="tem-color-btn" type="button" title="Random dark color for this node"><span class="tem-color-swatch"></span></button>
       <div class="tem-settings-wrap">
         <button class="tem-settings-btn" type="button" title="Advanced settings">⚙️</button>
         <div class="tem-settings-popup">
@@ -629,6 +702,8 @@ function buildEditorElement(
   const body = root.querySelector(".tem-body");
   const wrapBtn = root.querySelector(".tem-wrap-btn");
   const copyBtn = root.querySelector(".tem-copy-btn");
+  const colorBtn = root.querySelector(".tem-color-btn");
+  const colorSwatch = root.querySelector(".tem-color-swatch");
   const settingsBtn = root.querySelector(".tem-settings-btn");
   const settingsPopup = root.querySelector(".tem-settings-popup");
   const fontMinusBtn = root.querySelector(".tem-font-minus");
@@ -1184,6 +1259,20 @@ function buildEditorElement(
     update();
   });
 
+  function paintColorSwatch(hex) {
+    if (typeof hex !== "string" || !hex) return;
+    colorSwatch.style.setProperty("--tem-swatch", hex);
+    colorSwatch.classList.add("picked");
+  }
+  paintColorSwatch(initialNodeBg);
+
+  colorBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const colors = randomSemiDarkNodeColors();
+    paintColorSwatch(colors.bgcolor);
+    onNodeColor?.(colors);
+  });
+
   copyBtn.addEventListener("click", async () => {
     try {
       await navigator.clipboard.writeText(getText());
@@ -1267,6 +1356,7 @@ function buildEditorElement(
       syncInputHeight();
       updateGutter();
     },
+    paintNodeSwatch: paintColorSwatch,
 
     // Detaches everything registered outside `root` (document listeners,
     // ResizeObserver) so a deleted node can be garbage-collected.
@@ -1328,6 +1418,9 @@ app.registerExtension({
       const result = onConfigure?.apply(this, arguments);
       this._temConfigured = true;
       this._temConfiguredSize = Array.isArray(data?.size) ? data.size.slice() : null;
+      // Restore can land after the editor's first frame. The node color
+      // itself is applied by LiteGraph; this only keeps the swatch in step.
+      this._temPaintNodeSwatch?.(data?.bgcolor);
       return result;
     };
 
@@ -1399,8 +1492,21 @@ app.registerExtension({
             (enabled) => {
               node.properties.sameLineSpace = enabled;
             },
+            node.bgcolor,
+            ({ color, bgcolor }) => {
+              // Same fields as right-click → Colors. `color` is the header,
+              // `bgcolor` is the body. Both are saved on the workflow node.
+              if (typeof node.setColorOption === "function") {
+                node.setColorOption({ color, bgcolor });
+              } else {
+                node.color = color;
+                node.bgcolor = bgcolor;
+              }
+              node.setDirtyCanvas(true, true);
+            },
             variant
           );
+          node._temPaintNodeSwatch = editor.paintNodeSwatch;
           editor.root.style.minHeight = "220px";
           // No minWidth here. Nodes 2.0 puts this element in a grid column
           // whose max is min-content, so a 340px floor becomes the width the
@@ -1470,6 +1576,7 @@ app.registerExtension({
           widget.onRemove = function () {
             stretchObserver.disconnect();
             editor.root.removeEventListener("pointerdown", stretchEditor, true);
+            if (node._temPaintNodeSwatch === editor.paintNodeSwatch) node._temPaintNodeSwatch = null;
             editor.destroy();
             return onWidgetRemove?.apply(this, arguments);
           };

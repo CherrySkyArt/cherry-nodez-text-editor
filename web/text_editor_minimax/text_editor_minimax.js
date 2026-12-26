@@ -92,17 +92,67 @@ function isTextFieldKey(e) {
   return (!ctrl && !e.altKey) || (ctrl && !e.altKey && TEXT_FIELD_KEYS.has(e.key.toLowerCase()));
 }
 
+function isEditorHistoryKey(e) {
+  if (e.altKey || e.isComposing) return false;
+  if (!(e.ctrlKey || e.metaKey)) return false;
+  const key = e.key.toLowerCase();
+  return key === "z" || key === "y";
+}
+
+// Per-editor undo/redo. The window listener below owns the key, because it
+// stopImmediatePropagation()s before the div's own keydown can see it.
+const v2History = new WeakMap();
+const HISTORY_NAV_KEYS = new Set([
+  "arrowleft", "arrowright", "arrowup", "arrowdown", "home", "end",
+]);
+
+// ComfyUI's ChangeTracker treats Ctrl+Z in a focused <textarea> as text
+// undo, but v2 is a contenteditable div, so the same key reloads the whole
+// workflow and the editor is rebuilt a moment later. Skip that reload
+// while this editor is focused; the div has its own undo stack.
+function patchChangeTrackerUndo() {
+  const CT = window.comfyAPI?.changeTracker?.ChangeTracker;
+  if (!CT?.prototype?.undoRedo || CT._temUndoPatched) return;
+  const orig = CT.prototype.undoRedo;
+  CT.prototype.undoRedo = function (event) {
+    const target = event?.target;
+    const active = document.activeElement;
+    const inV2 =
+      (target instanceof Element && !!target.closest(".tem-v2 .tem-input")) ||
+      (active instanceof Element && !!active.closest(".tem-v2 .tem-input"));
+    if (inV2 && event && (event.ctrlKey || event.metaKey) && !event.altKey) {
+      const key = String(event.key || "").toLowerCase();
+      if (key === "z" || key === "y") return false;
+    }
+    return orig.apply(this, arguments);
+  };
+  CT._temUndoPatched = true;
+}
+patchChangeTrackerUndo();
+
 // Registered at import, before other extensions attach their setup()
 // listeners. Canvas arrow-key panning listens on window during capture,
 // ignores <textarea>/<input> only, and preventDefault()s arrow keys.
 // That runs before a listener on the div can stopPropagation, so the
-// caret never moves. Stopping here — without preventDefault — leaves the
-// browser's own caret/selection movement and keeps the pan off the editor.
-// Alt combinations are left alone so canvas shortcuts still work.
+// caret never moves. Stopping here — without preventDefault on arrow
+// keys — leaves the browser's own caret movement and keeps the pan off
+// the editor. Ctrl+Z / Ctrl+Y are preventDefault'd so the browser can't
+// restore one <div> per line (that layout doesn't match the highlight,
+// so the text jumps and the caret is dropped). Alt combinations are
+// left alone so canvas shortcuts still work.
 window.addEventListener("keydown", (e) => {
   const target = e.target;
-  if (!(target instanceof Element) || !target.closest(".tem-v2 .tem-input")) return;
-  if (!isTextFieldKey(e)) return;
+  if (!(target instanceof Element)) return;
+  const input = target.closest(".tem-v2 .tem-input");
+  if (!input || !isTextFieldKey(e)) return;
+  patchChangeTrackerUndo();
+  const history = v2History.get(input);
+  if (history && isEditorHistoryKey(e)) {
+    e.preventDefault();
+    history.onKey(e);
+  } else if (history && HISTORY_NAV_KEYS.has(e.key.toLowerCase())) {
+    history.breakGroup();
+  }
   e.stopImmediatePropagation();
 }, true);
 
@@ -959,6 +1009,9 @@ function buildEditorElement(
 
   // Flattening writes the div, which can fire "input" and re-enter update.
   let updating = false;
+  // Replaced for v2. External setValue (workflow restore) drops the stack
+  // so Ctrl+Z can't bring back text from before the restore.
+  let resetEditorHistory = () => {};
   function update() {
     if (updating) return;
     updating = true;
@@ -1138,14 +1191,194 @@ function buildEditorElement(
   input.addEventListener("input", update);
 
   if (isV2) {
+    // Browser undo on this div restores <div>s / spellcheck markup, which
+    // wrap differently from the highlight and paint in the default text
+    // color until the next pass. Own the stack instead: one flat string,
+    // applied together with the highlight, caret included.
+    const HISTORY_LIMIT = 200;
+    const undoStack = [];
+    const redoStack = [];
+    let historyMode = null;
+    let historyCaret = null;
+    let applyingHistory = false;
+    let suppressNativeHistory = false;
+    let historyKeyStamp = -1;
+    const TYPE_INPUTS = new Set([
+      "insertText",
+      "insertCompositionText",
+      "insertLineBreak",
+      "insertParagraph",
+    ]);
+
+    function logicalSelection() {
+      const logicalLength = readDivText().length;
+      const sel = window.getSelection();
+      if (!sel || sel.rangeCount === 0) return { start: logicalLength, end: logicalLength };
+      const range = sel.getRangeAt(0);
+      if (range.startContainer !== input && !input.contains(range.startContainer)) {
+        return { start: logicalLength, end: logicalLength };
+      }
+      const clamp = (container, offset) =>
+        Math.max(0, Math.min(logicalLength, collectEditableText(input, { container, offset }).length));
+      return {
+        start: clamp(range.startContainer, range.startOffset),
+        end: clamp(range.endContainer, range.endOffset),
+      };
+    }
+
+    function restoreCaret(start, end) {
+      if (document.activeElement !== input) input.focus({ preventScroll: true });
+      const sel = window.getSelection();
+      if (!sel) return;
+      const range = document.createRange();
+      const node = input.firstChild;
+      if (!node || node.nodeType !== Node.TEXT_NODE) {
+        range.setStart(input, 0);
+        range.collapse(true);
+      } else {
+        const max = node.data.length;
+        const a = Math.max(0, Math.min(start, max));
+        const b = Math.max(0, Math.min(end, max));
+        range.setStart(node, Math.min(a, b));
+        range.setEnd(node, Math.max(a, b));
+      }
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+
+    function pushUndoPoint() {
+      const sel = logicalSelection();
+      const entry = { text: readDivText(), start: sel.start, end: sel.end };
+      const last = undoStack[undoStack.length - 1];
+      if (last && last.text === entry.text && last.start === entry.start && last.end === entry.end) {
+        redoStack.length = 0;
+        return;
+      }
+      undoStack.push(entry);
+      if (undoStack.length > HISTORY_LIMIT) undoStack.shift();
+      redoStack.length = 0;
+    }
+
+    function applyHistoryState(state) {
+      const scrollTop = body.scrollTop;
+      const scrollLeft = body.scrollLeft;
+      applyingHistory = true;
+      try {
+        writeDivText(state.text);
+        update();
+        restoreCaret(state.start, state.end);
+      } finally {
+        applyingHistory = false;
+        body.scrollTop = scrollTop;
+        body.scrollLeft = scrollLeft;
+      }
+    }
+
+    function performUndo() {
+      if (!undoStack.length) return;
+      const sel = logicalSelection();
+      redoStack.push({ text: readDivText(), start: sel.start, end: sel.end });
+      applyHistoryState(undoStack.pop());
+      historyMode = null;
+      historyCaret = null;
+    }
+
+    function performRedo() {
+      if (!redoStack.length) return;
+      const sel = logicalSelection();
+      undoStack.push({ text: readDivText(), start: sel.start, end: sel.end });
+      applyHistoryState(redoStack.pop());
+      historyMode = null;
+      historyCaret = null;
+    }
+
+    function breakHistoryGroup() {
+      historyMode = null;
+      historyCaret = null;
+    }
+
+    function onHistoryKey(e) {
+      if (suppressNativeHistory && e.timeStamp === historyKeyStamp) return;
+      historyKeyStamp = e.timeStamp;
+      suppressNativeHistory = true;
+      try {
+        const key = e.key.toLowerCase();
+        if (key === "y" || (key === "z" && e.shiftKey)) performRedo();
+        else performUndo();
+      } finally {
+        queueMicrotask(() => {
+          suppressNativeHistory = false;
+        });
+      }
+    }
+
+    resetEditorHistory = () => {
+      undoStack.length = 0;
+      redoStack.length = 0;
+      breakHistoryGroup();
+    };
+    v2History.set(input, { onKey: onHistoryKey, breakGroup: breakHistoryGroup });
+
+    input.addEventListener("beforeinput", (e) => {
+      const type = e.inputType || "";
+      if (type === "historyUndo" || type === "historyRedo") {
+        e.preventDefault();
+        if (suppressNativeHistory || applyingHistory) return;
+        if (type === "historyRedo") performRedo();
+        else performUndo();
+        return;
+      }
+      if (updating || applyingHistory) return;
+      const isLineBreak = type === "insertLineBreak" || type === "insertParagraph";
+      const isType = TYPE_INPUTS.has(type);
+      const isDelete = type.startsWith("delete");
+      const sel = logicalSelection();
+      // A newline is its own step. Characters and deletions keep grouping
+      // while the caret advances, same as a textarea's undo burst.
+      const canCoalesce =
+        !isLineBreak &&
+        ((type === "insertCompositionText" && historyMode === "type") ||
+          (sel.start === sel.end &&
+            historyCaret === sel.start &&
+            ((historyMode === "type" && isType) || (historyMode === "delete" && isDelete))));
+      if (!canCoalesce) pushUndoPoint();
+      else redoStack.length = 0;
+      historyMode = isLineBreak ? null : isType ? "type" : isDelete ? "delete" : null;
+      if (!historyMode) historyCaret = null;
+    });
+
+    // After update() has flattened and the browser has placed the caret.
+    input.addEventListener("input", () => {
+      if (applyingHistory || updating) return;
+      if (historyMode !== "type" && historyMode !== "delete") return;
+      const sel = logicalSelection();
+      if (sel.start !== sel.end) {
+        breakHistoryGroup();
+        return;
+      }
+      historyCaret = sel.start;
+    });
+
     // Bubble-phase backup for the window capture listener above. ComfyUI's
     // handlers listen on window/document, so stopping propagation here keeps
     // them out of keys a text field owns: Delete would delete the node,
     // Ctrl+V would paste copied nodes, Ctrl+A would select all nodes.
     // Shortcuts like Ctrl+Enter (queue) still propagate, the same as in v1.
+    // The capture listener usually stopImmediatePropagation()s first; this
+    // still runs if a key reaches the div, and onHistoryKey ignores the
+    // duplicate.
     input.addEventListener("keydown", (e) => {
+      if (isEditorHistoryKey(e)) {
+        e.preventDefault();
+        e.stopPropagation();
+        onHistoryKey(e);
+        return;
+      }
       if (isTextFieldKey(e)) e.stopPropagation();
     });
+
+    input.addEventListener("pointerdown", () => breakHistoryGroup());
+    input.addEventListener("blur", () => breakHistoryGroup());
 
     // Raw text offset of a DOM position inside the div, counting <br> as "\n"
     // like readDivText() does.
@@ -1183,8 +1416,12 @@ function buildEditorElement(
       if (!text || !e.clipboardData) return; // nothing selected: let the browser do its default
       e.preventDefault();
       e.clipboardData.setData("text/plain", text);
-      // execCommand keeps the deletion in the native undo history.
-      if (e.type === "cut") document.execCommand("delete");
+      // execCommand("delete") does not emit beforeinput, so the undo
+      // point has to be taken before the text disappears.
+      if (e.type === "cut") {
+        pushUndoPoint();
+        document.execCommand("delete");
+      }
     }
     input.addEventListener("copy", onCopyOrCut);
     input.addEventListener("cut", onCopyOrCut);
@@ -1195,6 +1432,7 @@ function buildEditorElement(
       // rich-text fallback needs forcing.
       if (input.contentEditable === "true") {
         e.preventDefault();
+        pushUndoPoint();
         document.execCommand("insertText", false, e.clipboardData?.getData("text/plain") ?? "");
       }
     });
@@ -1345,7 +1583,9 @@ function buildEditorElement(
     root,
     getValue: getText,
     setValue: (v) => {
-      setText(v ?? "");
+      const next = v ?? "";
+      if (isV2 && next !== getText()) resetEditorHistory();
+      setText(next);
       update();
     },
 
@@ -1372,6 +1612,9 @@ console.log("[text_editor_minimax] extension script loaded"); // confirms the JS
 
 app.registerExtension({
   name: "minimax.TextEditorMinimax",
+  setup() {
+    patchChangeTrackerUndo();
+  },
   settings: [
     {
       id: SETTING_FONT_SIZE,
